@@ -1,0 +1,2413 @@
+-- MOUSED universal hub - chat command edition
+-- No Rayfield UI. Every feature is a /command typed in Roblox chat.
+-- Commands are local only: they never reach the server.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TextChatService = game:GetService("TextChatService")
+local StarterGui = game:GetService("StarterGui")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+local GuiService = game:GetService("GuiService")
+local ContextActionService = game:GetService("ContextActionService")
+local SoundService = game:GetService("SoundService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+---------------------------------------------------------------------------
+-- STATE
+---------------------------------------------------------------------------
+local State = {
+    SpeedEnabled = false, CurrentSpeed = 16,
+    JumpEnabled = false, CurrentJump = 50, JumpLoop = false,
+    FlyEnabled = false, FlySpeed = 50,
+    NoclipEnabled = false, InfiniteJump = false, AutoJump = false,
+    GravityEnabled = false, CurrentGravity = 196.2,
+    HipHeightEnabled = false, CurrentHipHeight = 0,
+    Spin = false, SpinSpeed = 50,
+    WallhopEnabled = false,
+    Feather = false, FeatherGravity = 20, FeatherSpeed = 1,
+    FakeLag = false, FakeLagDelay = 2, FakeLagId = 0,
+    Invis = false, InvisOffset = 7, InvisAccurate = false, InvisHighlight = false,
+    Float = false, FloatSize = 5, FloatTransparency = 1, FloatOffset = 3, FloatMoveSpeed = 18,
+    ESP = false, ESPColor = Color3.fromRGB(255, 0, 0), ESPTransparency = 0.5,
+    RainbowESP = false, TeamESP = false,
+    TeamESPColor = Color3.fromRGB(0, 255, 0), OpponentESPColor = Color3.fromRGB(255, 0, 0),
+    Tracers = false, TeamTracers = false,
+    Aimbot = false, AimRadius = 150, AimSmoothness = 0.85, AimPart = "Head",
+    Fullbright = false, RemoveFog = false, XRay = false, FPSBoost = false,
+    ScrollZoom = false, InfiniteZoom = false,
+    AntiAFK = false, AntiFling = false, AntiTouch = false, InstantPrompts = false,
+    Spectate = false, Follow = false, Bypass = false,
+    Target = nil, Music = nil, MusicLoop = true, MusicVolume = 0.5,
+    UwuAuto = false, BullyAuto = false,
+    FOV = 70, SavedPosition = Vector3.new(0, 0, 0), WorkspacePart = "",
+    Collision = false, CollisionTarget = "",
+}
+
+local HipHeightOriginals = setmetatable({}, { __mode = "k" })
+
+local Connections = {}
+-- Keep each feature's saved values separate.
+local MovementOriginals = setmetatable({}, { __mode = "k" })
+local NoclipOriginals = setmetatable({}, { __mode = "k" })
+local TouchOriginals = setmetatable({}, { __mode = "k" })
+local PromptOriginals = setmetatable({}, { __mode = "k" })
+
+local GravityOriginal = nil
+local LightingOriginals = nil
+
+local function Track(name, conn)
+    if Connections[name] then Connections[name]:Disconnect() end
+    Connections[name] = conn
+end
+
+local function Untrack(name)
+    if Connections[name] then Connections[name]:Disconnect() end
+    Connections[name] = nil
+end
+
+local function GetCharacter()
+    return LocalPlayer.Character
+end
+
+local function GetHumanoid()
+    local c = GetCharacter()
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function GetRoot()
+    local c = GetCharacter()
+    return c and (c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso"))
+end
+
+local InvisOriginals = setmetatable({}, { __mode = "k" })
+
+local function RestoreInvisParts()
+    for part, original in pairs(InvisOriginals) do
+        if part and part.Parent then
+            part.LocalTransparencyModifier = original
+        end
+        InvisOriginals[part] = nil
+    end
+end
+
+local function SetInvis(enabled)
+    State.Invis = enabled
+
+    Untrack("InvisDescendant")
+    RestoreInvisParts()
+
+    if not enabled then
+        return
+    end
+
+    local character = GetCharacter()
+    if not character then return end
+
+    local function HidePart(part)
+        if not part:IsA("BasePart") then return end
+
+        if InvisOriginals[part] == nil then
+            InvisOriginals[part] = part.LocalTransparencyModifier
+        end
+
+        part.LocalTransparencyModifier = 1
+    end
+
+    for _, descendant in ipairs(character:GetDescendants()) do
+        HidePart(descendant)
+    end
+
+    Track("InvisDescendant", character.DescendantAdded:Connect(HidePart))
+end
+
+-- Strong references are kept until every changed part is restored.
+local XRayOriginals = {}
+
+local function IsCharacterPart(part)
+    local current = part.Parent
+
+    while current and current ~= Workspace do
+        if current:IsA("Model")
+            and current:FindFirstChildOfClass("Humanoid") then
+            return true
+        end
+
+        current = current.Parent
+    end
+
+    return false
+end
+
+local function RestoreXRay()
+    -- Disconnect first so no new parts are added while restoration runs.
+    Untrack("XRayDescendant")
+    State.XRay = false
+
+    -- Copy the entries before clearing the table. This avoids changing a
+    -- table while iterating through it and makes sure every saved part is tried.
+    local restoreList = {}
+
+    for part, original in pairs(XRayOriginals) do
+        restoreList[#restoreList + 1] = {
+            Part = part,
+            Original = original
+        }
+    end
+
+    for _, entry in ipairs(restoreList) do
+        local part = entry.Part
+        local original = entry.Original
+
+        if part then
+            pcall(function()
+                if part:IsA("BasePart") then
+                    part.LocalTransparencyModifier = original
+                end
+            end)
+        end
+    end
+
+    table.clear(XRayOriginals)
+end
+
+local function ApplyXRay()
+    -- Restore any previous run before taking a fresh snapshot.
+    RestoreXRay()
+    State.XRay = true
+
+    local function MakeTransparent(part)
+        if not State.XRay then return end
+        if not part:IsA("BasePart") then return end
+        if IsCharacterPart(part) then return end
+
+        if XRayOriginals[part] == nil then
+            XRayOriginals[part] = part.LocalTransparencyModifier
+        end
+
+        part.LocalTransparencyModifier = 0.65
+    end
+
+    for _, descendant in ipairs(Workspace:GetDescendants()) do
+        MakeTransparent(descendant)
+    end
+
+    Track("XRayDescendant", Workspace.DescendantAdded:Connect(MakeTransparent))
+end
+
+local function FindWallNormal(character, root)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { character }
+
+    local directions = {
+        Vector3.new(1, 0, 0),
+        Vector3.new(-1, 0, 0),
+        Vector3.new(0, 0, 1),
+        Vector3.new(0, 0, -1),
+        Vector3.new(1, 0, 1).Unit,
+        Vector3.new(-1, 0, 1).Unit,
+        Vector3.new(1, 0, -1).Unit,
+        Vector3.new(-1, 0, -1).Unit,
+    }
+
+    local closestNormal = nil
+    local closestDistance = 3.5
+
+    for _, direction in ipairs(directions) do
+        local result = Workspace:Raycast(
+            root.Position + Vector3.new(0, 1, 0),
+            direction * 3.5,
+            params
+        )
+
+        if result
+            and result.Instance:IsA("BasePart")
+            and result.Instance.CanCollide
+            and math.abs(result.Normal.Y) < 0.25
+        then
+            local distance = (result.Position - root.Position).Magnitude
+
+            if distance < closestDistance then
+                closestDistance = distance
+                closestNormal = result.Normal
+            end
+        end
+    end
+
+    return closestNormal
+end
+
+local function EnableWallhop()
+    Untrack("Wallhop")
+
+    local lastHop = 0
+    local hopCooldown = 0.3
+
+    Track("Wallhop", RunService.Heartbeat:Connect(function()
+        if not State.WallhopEnabled then return end
+        if UserInputService:GetFocusedTextBox() then return end
+        if not UserInputService:IsKeyDown(Enum.KeyCode.Space) then return end
+
+        local character = GetCharacter()
+        local humanoid = GetHumanoid()
+        local root = GetRoot()
+
+        if not character or not humanoid or not root then return end
+        if humanoid.Health <= 0 then return end
+        if humanoid.FloorMaterial ~= Enum.Material.Air then return end
+
+        local wallNormal = FindWallNormal(character, root)
+        if not wallNormal then return end
+
+        if os.clock() - lastHop < hopCooldown then return end
+        lastHop = os.clock()
+
+        local velocity = root.AssemblyLinearVelocity
+
+        root.AssemblyLinearVelocity = Vector3.new(
+            velocity.X + wallNormal.X * 8,
+            math.max(velocity.Y, humanoid.JumpPower),
+            velocity.Z + wallNormal.Z * 8
+        )
+    end))
+end
+
+local function DisableWallhop()
+    Untrack("Wallhop")
+end
+
+---------------------------------------------------------------------------
+-- CHAT OUTPUT (replaces Rayfield:Notify)
+---------------------------------------------------------------------------
+local function Notify(text)
+    if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+        local channels = TextChatService:FindFirstChild("TextChannels")
+        local channel = channels and (channels:FindFirstChild("RBXGeneral") or channels:FindFirstChildWhichIsA("TextChannel"))
+        if channel then
+            channel:DisplaySystemMessage("[MOUSED] " .. tostring(text))
+            return
+        end
+    end
+    pcall(function()
+        StarterGui:SetCore("ChatMakeSystemMessage", { Text = "[MOUSED] " .. tostring(text), Color = Color3.fromRGB(120, 200, 255) })
+    end)
+end
+
+---------------------------------------------------------------------------
+-- COMMAND REGISTRY
+---------------------------------------------------------------------------
+local Commands = {}
+local Aliases = {}
+
+local function Register(names, handler, usage)
+    if type(names) == "string" then names = { names } end
+    local entry = { Run = handler, Usage = usage, Name = names[1] }
+    for _, name in ipairs(names) do
+        Commands[name:lower()] = entry
+    end
+end
+
+local function Resolve(name)
+    return Commands[name:lower()]
+end
+-- Resolve a player by partial or exact name. Exact wins over partial.
+local function ResolvePlayer(query)
+    if not query or query == "" then return nil end
+    local q = query:lower()
+    local exact, partial = nil, {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            if p.Name:lower() == q or p.DisplayName:lower() == q then
+                exact = p
+            elseif p.Name:lower():sub(1, #q) == q or p.DisplayName:lower():sub(1, #q) == q then
+                table.insert(partial, p)
+            end
+        end
+    end
+    if exact then return exact end
+    if #partial == 1 then return partial[1] end
+    if #partial > 1 then
+        local names = {}
+        for _, p in ipairs(partial) do table.insert(names, p.Name) end
+        Notify("Multiple matches: " .. table.concat(names, ", ") .. ". Type more characters.")
+        return nil
+    end
+    Notify("No player matches '" .. query .. "'.")
+    return nil
+end
+
+local function ParseColor(text)
+    local r, g, b = text:match("(%d+)%s*,%s*(%d+)%s*,%s*(%d+)")
+    if not r then return nil end
+    return Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b))
+end
+
+local function ParseVector(text)
+    local x, y, z = text:match("(-?%d+%.?%d*)%s*,%s*(-?%d+%.?%d*)%s*,%s*(-?%d+%.?%d*)")
+    if not x then return nil end
+    return Vector3.new(tonumber(x), tonumber(y), tonumber(z))
+end
+
+local function ParseNumber(arg, min, max)
+    if not arg then return nil end
+    local value = tonumber(arg)
+    if not value or value ~= value then return nil end -- nil or NaN
+    if min and value < min then value = min end
+    if max and value > max then value = max end
+    return value
+end
+
+local function RunCommand(text)
+    local body = text:gsub("^/", ""):gsub("^%s+", "")
+    local name, rest = body:match("^(%S+)%s*(.*)$")
+    if not name then return end
+    local entry = Resolve(name)
+    if entry then
+        local ok, err = pcall(entry.Run, rest ~= "" and rest or nil)
+        if not ok then Notify("Error: " .. tostring(err)) end
+        return
+    end
+    -- nearest match hint
+    local best, bestScore = nil, 0
+    for cmd in pairs(Commands) do
+        local score = 0
+        for i = 1, math.min(#cmd, #name) do
+            if cmd:sub(i, i) == name:lower():sub(i, i) then score += 1 else break end
+        end
+        if score > bestScore then best, bestScore = cmd, score end
+    end
+    if best and bestScore >= 2 then
+        Notify("Unknown '" .. name .. "'. Did you mean /" .. best .. "?")
+    else
+        Notify("Unknown command: " .. name)
+    end
+end
+
+---------------------------------------------------------------------------
+-- MOVEMENT FEATURES
+---------------------------------------------------------------------------
+local function SaveMovement(h)
+    if not h or MovementOriginals[h] then return end
+
+    MovementOriginals[h] = {
+        WalkSpeed = h.WalkSpeed,
+        JumpPower = h.JumpPower,
+        JumpHeight = h.JumpHeight,
+    }
+end
+
+local function ApplySpeed()
+    local h = GetHumanoid()
+    if not h or not State.SpeedEnabled then return end
+
+    SaveMovement(h)
+    h.WalkSpeed = State.CurrentSpeed
+end
+
+local function ApplyJump()
+    local h = GetHumanoid()
+    if not h or not State.JumpEnabled then return end
+
+    SaveMovement(h)
+
+    if h.UseJumpPower then
+        h.JumpPower = State.CurrentJump
+    else
+        h.JumpHeight = State.CurrentJump
+    end
+end
+
+local function RestoreSpeed()
+    local h = GetHumanoid()
+    local original = h and MovementOriginals[h]
+
+    if not h or not original then return end
+
+    h.WalkSpeed = original.WalkSpeed
+
+    -- Keep the saved jump values if Jump is still enabled.
+    if not State.JumpEnabled then
+        h.JumpPower = original.JumpPower
+        h.JumpHeight = original.JumpHeight
+        MovementOriginals[h] = nil
+    end
+end
+
+local function RestoreJump()
+    local h = GetHumanoid()
+    local original = h and MovementOriginals[h]
+
+    if not h or not original then return end
+
+    h.JumpPower = original.JumpPower
+    h.JumpHeight = original.JumpHeight
+
+    -- Keep the saved walk speed if Speed is still enabled.
+    if not State.SpeedEnabled then
+        h.WalkSpeed = original.WalkSpeed
+        MovementOriginals[h] = nil
+    end
+end
+
+local function RestoreMovement()
+    local h = GetHumanoid()
+    local original = h and MovementOriginals[h]
+
+    if not h or not original then return end
+
+    h.WalkSpeed = original.WalkSpeed
+    h.JumpPower = original.JumpPower
+    h.JumpHeight = original.JumpHeight
+
+    MovementOriginals[h] = nil
+end
+
+local function UpdateMovementLoop()
+    if State.SpeedEnabled or State.JumpEnabled then
+        if not Connections.Movement then
+            Connections.Movement = RunService.Heartbeat:Connect(function()
+                if State.SpeedEnabled then ApplySpeed() end
+                if State.JumpEnabled then ApplyJump() end
+            end)
+        end
+    else
+        Untrack("Movement")
+    end
+end
+
+-- FLY
+local function StartFly()
+    local root = GetRoot()
+    if not root then return end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "MOUSED_Fly"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.Parent = root
+    Track("Fly", RunService.RenderStepped:Connect(function()
+        local r = GetRoot()
+        if not r then return end
+        local cam = Workspace.CurrentCamera
+        local dir = Vector3.zero
+        local fwd = cam.CFrame.LookVector
+        local right = cam.CFrame.RightVector
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir += fwd end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir -= fwd end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir += right end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir -= right end
+        if UserInputService:IsKeyDown(Enum.KeyCode.E) then dir += Vector3.new(0, 1, 0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Q) then dir -= Vector3.new(0, 1, 0) end
+        if dir.Magnitude > 0 then dir = dir.Unit end
+        bv.Velocity = dir * State.FlySpeed
+    end))
+end
+
+local function StopFly()
+    Untrack("Fly")
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj.Name == "MOUSED_Fly" and obj:IsA("BodyVelocity") then obj:Destroy() end
+    end
+end
+
+-- NOCLIP
+local function SetNoclip(on)
+    if not on then
+        Untrack("Noclip")
+
+        for part, original in pairs(NoclipOriginals) do
+            if part and part.Parent then
+                part.CanCollide = original
+            end
+            NoclipOriginals[part] = nil
+        end
+
+        return
+    end
+
+    Track("Noclip", RunService.Stepped:Connect(function()
+        local character = GetCharacter()
+        if not character then return end
+
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if NoclipOriginals[part] == nil then
+                    NoclipOriginals[part] = part.CanCollide
+                end
+
+                part.CanCollide = false
+            end
+        end
+    end))
+end
+-- SPIN
+local function SetSpin(on)
+    if not on then Untrack("Spin"); return end
+    Track("Spin", RunService.RenderStepped:Connect(function(dt)
+        local r = GetRoot()
+        if r then r.CFrame *= CFrame.Angles(0, math.rad(State.SpinSpeed) * dt, 0) end
+    end))
+end
+
+-- FAKE LAG
+local function SetFakeLag(on)
+    State.FakeLag = on
+
+    State.FakeLagId = (State.FakeLagId or 0) + 1
+
+    if not on then
+        return
+    end
+
+    -- Visual-only placeholder.
+    Notify("FakeLag visual effect is not implemented yet.")
+end
+-- FEATHER FALL
+local function SetFeather(on)
+    if not on then Untrack("Feather"); return end
+    Track("Feather", RunService.Heartbeat:Connect(function()
+        local h = GetHumanoid()
+        if h and h:GetState() == Enum.HumanoidStateType.Freefall then
+            local r = GetRoot()
+            if r and r.AssemblyLinearVelocity.Y < -State.FeatherSpeed then
+                local v = r.AssemblyLinearVelocity
+                r.AssemblyLinearVelocity = Vector3.new(v.X, -State.FeatherGravity / 10, v.Z)
+            end
+        end
+    end))
+end
+
+---------------------------------------------------------------------------
+-- VISUALS
+---------------------------------------------------------------------------
+local ESPObjects = {}
+local ESPDistanceConnection = nil
+
+local function ClearESP()
+    if ESPDistanceConnection then
+        ESPDistanceConnection:Disconnect()
+        ESPDistanceConnection = nil
+    end
+
+    for _, obj in pairs(ESPObjects) do
+        if obj.Highlight then
+            obj.Highlight:Destroy()
+        end
+
+        if obj.Billboard then
+            obj.Billboard:Destroy()
+        end
+    end
+
+    table.clear(ESPObjects)
+end
+
+local function RefreshESP()
+    ClearESP()
+
+    if not State.ESP and not State.TeamESP then
+        return
+    end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local character = p.Character
+            local head = character:FindFirstChild("Head")
+            local root = character:FindFirstChild("HumanoidRootPart")
+
+            if head and root then
+                local isTeammate =
+                    LocalPlayer.Team ~= nil
+                    and p.Team == LocalPlayer.Team
+
+                local espColor = State.ESPColor
+
+                if State.TeamESP and isTeammate then
+                    espColor = State.TeamESPColor
+                end
+
+                -- Character highlight
+                local hl = Instance.new("Highlight")
+                hl.Name = "MOUSED_ESP"
+                hl.Adornee = character
+                hl.FillColor = espColor
+                hl.OutlineColor = espColor
+                hl.FillTransparency = State.ESPTransparency
+                hl.OutlineTransparency = 0
+                hl.Parent = game:GetService("CoreGui")
+
+                -- Username and distance display
+                local billboard = Instance.new("BillboardGui")
+                billboard.Name = "MOUSED_ESP_Info"
+                billboard.Adornee = head
+                billboard.Size = UDim2.new(0, 200, 0, 45)
+                billboard.StudsOffset = Vector3.new(0, 3, 0)
+                billboard.AlwaysOnTop = true
+                billboard.Parent = game:GetService("CoreGui")
+
+                local label = Instance.new("TextLabel")
+                label.Name = "PlayerInfo"
+                label.Size = UDim2.fromScale(1, 1)
+                label.BackgroundTransparency = 1
+                label.TextColor3 = espColor
+                label.TextStrokeTransparency = 0
+                label.Font = Enum.Font.GothamBold
+                label.TextSize = 14
+                label.Text = p.Name .. "\nLoading distance..."
+                label.Parent = billboard
+
+                ESPObjects[p] = {
+                    Highlight = hl,
+                    Billboard = billboard,
+                    Label = label
+                }
+            end
+        end
+    end
+
+    -- Keep distance text updated
+    local updateTimer = 0
+
+    ESPDistanceConnection = RunService.Heartbeat:Connect(function(dt)
+        updateTimer += dt
+
+        if updateTimer < 0.15 then
+            return
+        end
+
+        updateTimer = 0
+
+        local localRoot = GetRoot()
+        if not localRoot then
+            return
+        end
+
+        for player, objects in pairs(ESPObjects) do
+            local character = player.Character
+            local targetRoot = character
+                and character:FindFirstChild("HumanoidRootPart")
+
+            if targetRoot and objects.Label then
+                local distance =
+                    (localRoot.Position - targetRoot.Position).Magnitude
+
+                objects.Label.Text = string.format(
+                    "%s\n%d studs",
+                    player.Name,
+                    math.floor(distance + 0.5)
+                )
+            end
+        end
+    end)
+end
+
+-- SIMPLE SCREEN TRACERS
+local TracerGui = Instance.new("ScreenGui")
+TracerGui.Name = "MOUSED_TracerGui"
+TracerGui.IgnoreGuiInset = true
+TracerGui.ResetOnSpawn = false
+TracerGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local TracerLines = {}
+local TracerConnection
+
+local function ClearTracers()
+    for player, line in pairs(TracerLines) do
+        line:Destroy()
+        TracerLines[player] = nil
+    end
+end
+
+local function SetTracers()
+    if not State.Tracers and not State.TeamTracers then
+        if TracerConnection then
+            TracerConnection:Disconnect()
+            TracerConnection = nil
+        end
+
+        ClearTracers()
+        return
+    end
+
+    if TracerConnection then return end
+
+    TracerConnection = RunService.RenderStepped:Connect(function()
+        local camera = Workspace.CurrentCamera
+        if not camera then return end
+
+        local viewport = camera.ViewportSize
+        local startPoint = Vector2.new(viewport.X / 2, viewport.Y)
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer then
+                local character = player.Character
+                local root = character
+                    and character:FindFirstChild("HumanoidRootPart")
+
+                local teammate = LocalPlayer.Team ~= nil
+                    and player.Team == LocalPlayer.Team
+
+                local show = State.Tracers
+                    or (State.TeamTracers and teammate)
+
+                if root and show then
+                    local screenPos =
+                        camera:WorldToViewportPoint(root.Position)
+
+                    local line = TracerLines[player]
+
+                    if not line then
+                        line = Instance.new("Frame")
+                        line.BorderSizePixel = 0
+                        line.AnchorPoint = Vector2.new(0.5, 0.5)
+                        line.Parent = TracerGui
+                        TracerLines[player] = line
+                    end
+
+                    local direction =
+                        Vector2.new(screenPos.X, screenPos.Y) - startPoint
+
+                    if screenPos.Z <= 0 then
+                        direction = -direction
+                    end
+
+                    if direction.Magnitude > 0 then
+                        direction = direction.Unit
+                    else
+                        direction = Vector2.new(0, -1)
+                    end
+
+                    local margin = 8
+
+                    local scaleX = direction.X > 0
+                        and (viewport.X - margin - startPoint.X) / direction.X
+                        or (direction.X < 0
+                            and (margin - startPoint.X) / direction.X
+                            or math.huge)
+
+                    local scaleY = direction.Y < 0
+                        and (margin - startPoint.Y) / direction.Y
+                        or math.huge
+
+                    local endPoint
+
+local onScreen =
+    screenPos.Z > 0
+    and screenPos.X >= 0
+    and screenPos.X <= viewport.X
+    and screenPos.Y >= 0
+    and screenPos.Y <= viewport.Y
+
+if onScreen then
+    endPoint = Vector2.new(screenPos.X, screenPos.Y)
+else
+    local scale = math.min(scaleX, scaleY)
+    endPoint = startPoint + direction * scale
+end
+                    local delta = endPoint - startPoint
+
+                    line.Size = UDim2.fromOffset(delta.Magnitude, 2)
+                    line.Position = UDim2.fromOffset(
+                        (startPoint.X + endPoint.X) / 2,
+                        (startPoint.Y + endPoint.Y) / 2
+                    )
+
+                    line.Rotation = math.deg(
+                        math.atan2(delta.Y, delta.X)
+                    )
+
+                    line.BackgroundColor3 =
+                        teammate and State.TeamESPColor
+                        or State.ESPColor
+
+                    line.Visible = true
+
+                elseif TracerLines[player] then
+                    TracerLines[player].Visible = false
+                end
+            end
+        end
+    end)
+end
+
+local function ApplyLighting()
+    local lightingActive = State.Fullbright or State.RemoveFog
+
+    -- Save original lighting settings once.
+    if lightingActive and not LightingOriginals then
+        LightingOriginals = {
+            Brightness = Lighting.Brightness,
+            ClockTime = Lighting.ClockTime,
+            GlobalShadows = Lighting.GlobalShadows,
+            Ambient = Lighting.Ambient,
+            OutdoorAmbient = Lighting.OutdoorAmbient,
+            FogStart = Lighting.FogStart,
+            FogEnd = Lighting.FogEnd
+        }
+    end
+
+    if not LightingOriginals then
+        return
+    end
+
+    -- Restore the saved baseline before applying active effects.
+    Lighting.Brightness = LightingOriginals.Brightness
+    Lighting.ClockTime = LightingOriginals.ClockTime
+    Lighting.GlobalShadows = LightingOriginals.GlobalShadows
+    Lighting.Ambient = LightingOriginals.Ambient
+    Lighting.OutdoorAmbient = LightingOriginals.OutdoorAmbient
+    Lighting.FogStart = LightingOriginals.FogStart
+    Lighting.FogEnd = LightingOriginals.FogEnd
+
+    -- Apply Fullbright.
+    if State.Fullbright then
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.GlobalShadows = false
+        Lighting.Ambient = Color3.new(1, 1, 1)
+        Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
+    end
+
+    -- Apply RemoveFog.
+    if State.RemoveFog then
+        Lighting.FogStart = 0
+        Lighting.FogEnd = 9e9
+    end
+
+    -- Clear saved values when both effects are disabled.
+    if not lightingActive then
+        LightingOriginals = nil
+    end
+end
+
+---------------------------------------------------------------------------
+-- MISC
+---------------------------------------------------------------------------
+local function SetAntiAFK(on)
+    if not on then Untrack("AntiAFK"); return end
+    Track("AntiAFK", LocalPlayer.Idled:Connect(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end))
+end
+
+local function SetAntiTouch(on)
+    if not on then
+        Untrack("AntiTouch")
+
+        for part, original in pairs(TouchOriginals) do
+            if part and part.Parent then
+                part.CanTouch = original
+            end
+
+            TouchOriginals[part] = nil
+        end
+
+        return
+    end
+
+    Track("AntiTouch", RunService.Heartbeat:Connect(function()
+        local character = GetCharacter()
+        if not character then return end
+
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if TouchOriginals[part] == nil then
+                    TouchOriginals[part] = part.CanTouch
+                end
+
+                part.CanTouch = false
+            end
+        end
+    end))
+end
+
+local function SetInstantPrompts(on)
+    for _, v in ipairs(Workspace:GetDescendants()) do
+        if v:IsA("ProximityPrompt") then
+            if on then
+                if PromptOriginals[v] == nil then
+                    PromptOriginals[v] = v.HoldDuration
+                end
+
+                v.HoldDuration = 0
+            else
+                if PromptOriginals[v] ~= nil then
+                    v.HoldDuration = PromptOriginals[v]
+                    PromptOriginals[v] = nil
+                end
+            end
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- MUSIC
+---------------------------------------------------------------------------
+
+local MusicSound = nil
+
+local function StopMusic()
+    if MusicSound then
+        MusicSound:Stop()
+        MusicSound:Destroy()
+        MusicSound = nil
+    end
+
+    State.Music = nil
+end
+
+local function SetMusic(arg)
+    local id = tostring(arg or ""):match("(%d+)")
+
+    if not id then
+        Notify("Usage: /music <audio ID>")
+        return
+    end
+
+    StopMusic()
+
+    local sound = Instance.new("Sound")
+    sound.Name = "MOUSED_Music"
+    sound.SoundId = "rbxassetid://" .. id
+    sound.Volume = math.clamp(State.MusicVolume, 0, 1)
+    sound.Looped = State.MusicLoop
+    sound.Parent = SoundService
+
+    MusicSound = sound
+    State.Music = id
+
+    sound:Play()
+    Notify("Playing music ID: " .. id)
+end
+
+-- FLOAT PLATFORM
+---------------------------------------------------------------------------
+
+local FloatPlatform = nil
+
+local function StopFloatPlatform()
+    Untrack("FloatPlatform")
+
+    if FloatPlatform then
+        FloatPlatform:Destroy()
+        FloatPlatform = nil
+    end
+
+    State.Float = false
+end
+
+local function StartFloatPlatform()
+    -- Remove any previous platform before creating a new one.
+    StopFloatPlatform()
+
+    local root = GetRoot()
+    if not root then
+        Notify("Float failed: character not found.")
+        return
+    end
+
+    -- Prevent the Fly controller from applying its own movement at the same time.
+    StopFly()
+
+    local platform = Instance.new("Part")
+    platform.Name = "MOUSED_FloatPlatform"
+    platform.Size = Vector3.new(
+        math.max(1, State.FloatSize),
+        1,
+        math.max(1, State.FloatSize)
+    )
+    platform.Anchored = true
+    platform.CanCollide = true
+    platform.CanTouch = false
+    platform.CanQuery = false
+    platform.Transparency = math.clamp(State.FloatTransparency, 0, 1)
+    platform.Material = Enum.Material.SmoothPlastic
+    platform.Color = Color3.fromRGB(80, 170, 255)
+
+    -- Place the platform below the character's feet, not inside the character.
+    local humanoid = GetHumanoid()
+    local footClearance = (humanoid and humanoid.HipHeight or 0)
+        + (root.Size.Y / 2)
+        + (platform.Size.Y / 2)
+        + 0.05
+    platform.CFrame = CFrame.new(
+        root.Position.X,
+        root.Position.Y - footClearance,
+        root.Position.Z
+    )
+    platform.Parent = Workspace
+
+    FloatPlatform = platform
+    State.Float = true
+
+    -- Keep a fixed platform height while idle. The old code recalculated the
+    -- platform's Y from the character every frame, creating a feedback loop.
+    local platformY = platform.Position.Y
+
+    Track("FloatPlatform", RunService.Heartbeat:Connect(function(deltaTime)
+        local currentRoot = GetRoot()
+
+        if not currentRoot or not FloatPlatform or not FloatPlatform.Parent then
+            StopFloatPlatform()
+            return
+        end
+
+        local direction = 0
+
+        -- Ignore Q/E while the player is typing in a text box.
+        if not UserInputService:GetFocusedTextBox() then
+            local movingUp = UserInputService:IsKeyDown(Enum.KeyCode.Q)
+            local movingDown = UserInputService:IsKeyDown(Enum.KeyCode.E)
+
+            if movingUp and not movingDown then
+                direction = 1
+            elseif movingDown and not movingUp then
+                direction = -1
+            end
+        end
+
+        -- Only change the platform's height while Q or E is held.
+        if direction ~= 0 then
+            platformY = platformY + direction * State.FloatMoveSpeed * deltaTime
+        end
+
+        -- Follow horizontally only; never chase the character's vertical position.
+        FloatPlatform.CFrame = CFrame.new(
+            currentRoot.Position.X,
+            platformY,
+            currentRoot.Position.Z
+        )
+    end))
+
+    Notify("Float platform enabled.")
+end
+
+
+local function Panic()
+    State.SpeedEnabled = false; State.JumpEnabled = false; State.JumpLoop = false
+    State.FlyEnabled = false; State.NoclipEnabled = false; State.InfiniteJump = false
+    State.AutoJump = false; State.GravityEnabled = false; State.HipHeightEnabled = false
+    State.Spin = false; State.WallhopEnabled = false; State.Feather = false
+    State.FakeLag = false; State.Invis = false; State.Float = false
+    State.ESP = false; State.TeamESP = false; State.Tracers = false; State.TeamTracers = false
+    State.Aimbot = false; State.Fullbright = false; State.RemoveFog = false
+    State.AntiAFK = false; State.AntiFling = false; State.AntiTouch = false
+    State.InstantPrompts = false; State.ScrollZoom = false; State.InfiniteZoom = false
+
+    StopFly()
+    SetNoclip(false)
+    SetSpin(false)
+    SetFakeLag(false)
+    SetFeather(false)
+    SetInvis(false)
+    DisableWallhop()
+    StopFloatPlatform()
+
+    State.XRay = false
+    RestoreXRay()
+
+    SetAntiAFK(false)
+    SetAntiTouch(false)
+    SetInstantPrompts(false)
+    ClearESP()
+    StopMusic()
+
+    RestoreMovement()
+
+    local h = GetHumanoid()
+    if h then
+        h.WalkSpeed = 16
+        h.JumpPower = 50
+        h.JumpHeight = 7.2
+    end
+
+    Notify("Panic: all features stopped, movement restored.")
+end
+
+---------------------------------------------------------------------------
+-- COMMAND DEFINITIONS
+---------------------------------------------------------------------------
+-- Movement
+Register({ "speed", "spd" }, function(arg)
+    local value = ParseNumber(arg, 1)   -- no max
+    if arg and not value then
+        Notify("Speed needs a number, like /speed 32.5")
+        return
+    end
+    State.SpeedEnabled = true
+    if value then State.CurrentSpeed = value end
+    ApplySpeed()
+    UpdateMovementLoop()
+    Notify("Speed on (" .. State.CurrentSpeed .. ").")
+end, "/speed <value>")
+
+Register({ "unspeed", "unspd" }, function()
+    State.SpeedEnabled = false
+    RestoreSpeed()
+    UpdateMovementLoop()
+    Notify("Speed off.")
+end, "/unspeed")
+
+Register({ "jump", "jmp" }, function(arg)
+    local value = ParseNumber(arg, 1)
+
+    if arg and not value then
+        Notify("Jump needs a valid number, like /jump 50")
+        return
+    end
+
+    State.JumpEnabled = true
+
+    if value then
+        State.CurrentJump = value
+    end
+
+    ApplyJump()
+    UpdateMovementLoop()
+    Notify("Jump on (" .. State.CurrentJump .. ").")
+end, "/jump <value>")
+
+Register({ "unjump", "unjmp" }, function()
+    State.JumpEnabled = false
+    RestoreJump()
+    UpdateMovementLoop()
+    Notify("Jump off.")
+end, "/unjump")
+
+Register({ "jumploop", "jmploop" }, function()
+    State.JumpLoop = true
+    task.spawn(function()
+        while State.JumpLoop do ApplyJump(); task.wait(0.1) end
+    end)
+    Notify("Jump loop on.")
+end, "/jumploop")
+
+Register({ "unjumploop", "unjmploop" }, function()
+    State.JumpLoop = false
+    Notify("Jump loop off.")
+end, "/unjumploop")
+
+Register({ "infinitejump", "infjump", "infj" }, function()
+    State.InfiniteJump = true
+    if not Connections.InfJump then
+        Connections.InfJump = UserInputService.JumpRequest:Connect(function()
+            if State.InfiniteJump then
+                local h = GetHumanoid()
+                if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+            end
+        end)
+    end
+    Notify("Infinite jump on.")
+end, "/infinitejump or /infjump")
+
+Register({ "uninfinitejump", "uninfjump", "uninfj" }, function()
+    State.InfiniteJump = false
+    Untrack("InfJump")
+    Notify("Infinite jump off.")
+end, "/uninfinitejump or /uninfjump")
+
+Register({ "fly", "fl" }, function(arg)
+    local value = tonumber(arg)
+    State.FlyEnabled = true
+    if value then State.FlySpeed = value end
+    StartFly()
+    Notify("Fly on (" .. State.FlySpeed .. ").")
+end, "/fly <value>")
+
+Register({ "unfly", "unfl" }, function()
+    State.FlyEnabled = false
+    StopFly()
+    Notify("Fly off.")
+end, "/unfly")
+
+Register({ "flyspeed", "flspeed" }, function(arg)
+    local value = ParseNumber(arg, 1)
+    if not value then
+        Notify("Usage: /flyspeed 32.5")
+        return
+    end
+    State.FlySpeed = value
+    Notify("Fly speed " .. State.FlySpeed .. ".")
+end, "/flyspeed <value>")
+
+Register({ "noclip", "nc" }, function()
+    State.NoclipEnabled = true
+    SetNoclip(true)
+    Notify("Noclip on.")
+end, "/noclip")
+
+Register({ "unnoclip", "unnc" }, function()
+    State.NoclipEnabled = false
+    SetNoclip(false)
+    Notify("Noclip off.")
+end, "/unnoclip")
+
+Register({ "gravity", "grav" }, function(arg)
+    local value = ParseNumber(arg, 0)
+
+    if arg and not value then
+        Notify("Usage: /gravity <number>")
+        return
+    end
+
+    if GravityOriginal == nil then
+        GravityOriginal = Workspace.Gravity
+    end
+
+    State.GravityEnabled = true
+
+    if value then
+        State.CurrentGravity = value
+    end
+
+    Workspace.Gravity = State.CurrentGravity
+    Notify("Gravity " .. State.CurrentGravity .. ".")
+end, "/gravity <value>")
+
+Register({ "ungravity", "ungrav" }, function()
+    State.GravityEnabled = false
+
+    if GravityOriginal ~= nil then
+        Workspace.Gravity = GravityOriginal
+        GravityOriginal = nil
+    end
+
+    Notify("Original gravity restored.")
+end, "/ungravity")
+
+Register({ "hipheight", "hip" }, function(arg)
+    local value = ParseNumber(arg)
+
+    if not value then
+        Notify("Usage: /hipheight <number>")
+        return
+    end
+
+    local h = GetHumanoid()
+    if not h then
+        Notify("Character not found.")
+        return
+    end
+
+    if HipHeightOriginals[h] == nil then
+        HipHeightOriginals[h] = h.HipHeight
+    end
+
+    State.HipHeightEnabled = true
+    State.CurrentHipHeight = value
+
+    h.HipHeight = value
+    Notify("Hip height " .. value .. ".")
+end, "/hipheight <value>")
+
+Register({ "unhipheight", "unhip" }, function()
+    State.HipHeightEnabled = false
+
+    local h = GetHumanoid()
+
+    if h and HipHeightOriginals[h] ~= nil then
+        h.HipHeight = HipHeightOriginals[h]
+        HipHeightOriginals[h] = nil
+    end
+
+    Notify("Original hip height restored.")
+end, "/unhipheight")
+
+Register({ "spin", "sp" }, function(arg)
+    local value = tonumber(arg)
+    State.Spin = true
+    if value then State.SpinSpeed = value end
+    if not Connections.Spin then
+        Connections.Spin = RunService.RenderStepped:Connect(function(dt)
+            local root = GetRoot()
+            if root and State.Spin then
+                root.CFrame *= CFrame.Angles(0, math.rad(State.SpinSpeed) * dt, 0)
+            end
+        end)
+    end
+    Notify("Spin on (" .. State.SpinSpeed .. ").")
+end, "/spin <value>")
+
+Register({ "unspin", "unsp" }, function()
+    State.Spin = false
+    Untrack("Spin")
+    Notify("Spin off.")
+end, "/unspin")
+
+Register({ "wallhop", "wh" }, function()
+    State.WallhopEnabled = true
+    EnableWallhop()
+    Notify("Wallhop on.")
+end, "/wallhop")
+
+Register({ "unwallhop", "unwh" }, function()
+    State.WallhopEnabled = false
+    DisableWallhop()
+    Notify("Wallhop off.")
+end, "/unwallhop")
+
+Register({ "invis", "iv" }, function(arg)
+    if arg and arg:lower() == "off" then
+        SetInvis(false)
+        Notify("Local invisibility off.")
+        return
+    end
+
+    SetInvis(true)
+    Notify("Local invisibility on.")
+end, "/invis or /invis off")
+
+Register({ "uninvis", "univ" }, function()
+    SetInvis(false)
+    Notify("Local invisibility off.")
+end, "/uninvis")
+
+Register({ "feather" }, function()
+    State.Feather = true
+    SetFeather(true)
+    Notify("Feather on.")
+end, "/feather")
+
+Register({ "unfeather" }, function()
+    State.Feather = false
+    SetFeather(false)
+    Notify("Feather off.")
+end, "/unfeather")
+
+Register({ "fakelag", "flg" }, function(arg)
+    local value = tonumber(arg)
+
+    if value then
+        State.FakeLagDelay = math.clamp(value, 0.05, 5)
+    end
+
+    SetFakeLag(true)
+    Notify("FakeLag enabled (visual effect not implemented).")
+end, "/fakelag <delay>")
+
+Register({ "unfakelag", "unflg" }, function()
+    SetFakeLag(false)
+    Notify("FakeLag off.")
+end, "/unfakelag")
+
+Register({ "float", "flt" }, function()
+    StartFloatPlatform()
+end, "/float")
+
+Register({ "unfloat", "unflt" }, function()
+    StopFloatPlatform()
+    Notify("Float off.")
+end, "/unfloat")
+--Visual
+-- NORMAL ESP
+Register({ "esp" }, function(arg)
+    local color = arg and ParseColor(arg)
+
+    State.ESP = true
+
+    if color then
+        State.ESPColor = color
+    end
+
+    RefreshESP()
+    Notify("ESP on.")
+end, "/esp or /esp 255,0,0")
+
+Register({ "unesp" }, function()
+    State.ESP = false
+    RefreshESP()
+    Notify("ESP off.")
+end, "/unesp")
+
+-- TEAM ESP
+Register({ "teamesp", "tesp" }, function(arg)
+    local color = arg and ParseColor(arg)
+
+    State.TeamESP = true
+
+    if color then
+        State.TeamESPColor = color
+    end
+
+    RefreshESP()
+    Notify("Team ESP on.")
+end, "/teamesp")
+
+Register({ "unteamesp", "untesp" }, function()
+    State.TeamESP = false
+    RefreshESP()
+    Notify("Team ESP off.")
+end, "/unteamesp")
+
+Register({ "tracers", "trc" }, function()
+    State.Tracers = true
+    SetTracers()
+    Notify("Tracers on.")
+end, "/tracers")
+
+Register({ "untracers", "untrc" }, function()
+    State.Tracers = false
+    SetTracers()
+    Notify("Tracers off.")
+end, "/untracers")
+
+Register({ "teamtracers", "ttrc" }, function()
+    State.TeamTracers = true
+    SetTracers()
+    Notify("Team tracers on.")
+end, "/teamtracers")
+
+Register({ "unteamtracers", "unttrc" }, function()
+    State.TeamTracers = false
+    SetTracers()
+    Notify("Team tracers off.")
+end, "/unteamtracers")
+
+Register({ "xray", "xr" }, function()
+    State.XRay = true
+    ApplyXRay()
+    Notify("X-Ray on.")
+end, "/xray")
+
+Register({ "unxray", "unxr" }, function()
+    State.XRay = false
+    RestoreXRay()
+    Notify("X-Ray off.")
+end, "/unxray")
+
+Register({ "fullbright", "fb" }, function()
+    State.Fullbright = true
+    ApplyLighting()
+    Notify("Fullbright on.")
+end, "/fullbright")
+
+Register({ "unfullbright", "unfb" }, function()
+    State.Fullbright = false
+    ApplyLighting()
+    Notify("Fullbright off.")
+end, "/unfullbright")
+
+Register({ "removefog", "rf" }, function()
+    State.RemoveFog = true
+    ApplyLighting()
+    Notify("RemoveFog on.")
+end, "/removefog")
+
+Register({ "unremovefog", "unrf" }, function()
+    State.RemoveFog = false
+    ApplyLighting()
+    Notify("RemoveFog off.")
+end, "/unremovefog")
+
+Register({ "fpsboost", "fps" }, function()
+    State.FPSBoost = true
+    Notify("FPS boost on.")
+end, "/fpsboost")
+
+Register({ "unfpsboost", "unfps" }, function()
+    State.FPSBoost = false
+    Notify("FPS boost off.")
+end, "/unfpsboost")
+--Others/Fun
+
+-- Camera state shared by Spectate and Follow
+local OriginalCameraType = nil
+local OriginalCameraSubject = nil
+
+local function GetTargetPlayer()
+    if not State.Target then
+        Notify("Set a target first: /target <username>")
+        return nil
+    end
+
+    local target = Players:FindFirstChild(State.Target)
+    if not target then
+        Notify("Target player not found.")
+        return nil
+    end
+
+    return target
+end
+
+local function SaveCamera()
+    if OriginalCameraType ~= nil then return end
+
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+
+    OriginalCameraType = camera.CameraType
+    OriginalCameraSubject = camera.CameraSubject
+end
+
+local function RestoreCamera()
+    Untrack("CameraFollow")
+    Untrack("SpectateRespawn")
+
+    local camera = Workspace.CurrentCamera
+    if camera and OriginalCameraType ~= nil then
+        camera.CameraType = OriginalCameraType
+        camera.CameraSubject = OriginalCameraSubject
+    end
+
+    OriginalCameraType = nil
+    OriginalCameraSubject = nil
+end
+
+local function StartSpectating()
+    local target = GetTargetPlayer()
+    if not target then
+        State.Spectate = false
+        return
+    end
+
+    local character = target.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not humanoid then
+        State.Spectate = false
+        Notify("Target character is not available.")
+        return
+    end
+
+    SaveCamera()
+    Untrack("CameraFollow")
+
+    local camera = Workspace.CurrentCamera
+    if camera then
+        camera.CameraType = Enum.CameraType.Custom
+        camera.CameraSubject = humanoid
+    end
+
+    Track("SpectateRespawn", target.CharacterAdded:Connect(function(newCharacter)
+        task.wait(0.2)
+
+        if not State.Spectate then return end
+
+        local newHumanoid = newCharacter:FindFirstChildOfClass("Humanoid")
+        local currentCamera = Workspace.CurrentCamera
+
+        if newHumanoid and currentCamera then
+            currentCamera.CameraType = Enum.CameraType.Custom
+            currentCamera.CameraSubject = newHumanoid
+        end
+    end))
+end
+
+local function StopSpectating()
+    Untrack("SpectateRespawn")
+
+    if not State.Follow then
+        RestoreCamera()
+    end
+end
+
+
+local FollowToken = 0
+
+local function StopFollow()
+    State.Follow = false
+    FollowToken += 1
+
+    Untrack("CameraFollow")
+
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    if humanoid and root then
+        humanoid:MoveTo(root.Position)
+    end
+end
+
+local function StartFollow()
+    local target = State.Target and Players:FindFirstChild(State.Target)
+
+    if not target or target == LocalPlayer then
+        State.Follow = false
+        Notify("Set a valid target first: /target <username>")
+        return
+    end
+
+    State.Follow = true
+    FollowToken += 1
+
+    local myToken = FollowToken
+
+    Untrack("CameraFollow")
+
+    task.spawn(function()
+        while State.Follow and FollowToken == myToken do
+            local targetCharacter = target.Character
+            local targetRoot = targetCharacter
+                and targetCharacter:FindFirstChild("HumanoidRootPart")
+
+            local character = LocalPlayer.Character
+            local humanoid = character
+                and character:FindFirstChildOfClass("Humanoid")
+            local root = character
+                and character:FindFirstChild("HumanoidRootPart")
+
+            if not target.Parent or not targetRoot then
+                State.Follow = false
+                Notify("Follow stopped: target unavailable.")
+                break
+            end
+
+            if not humanoid or not root then
+                task.wait(0.5)
+                continue
+            end
+
+            local path = PathfindingService:CreatePath({
+                AgentRadius = 2,
+                AgentHeight = 5,
+                AgentCanJump = true,
+                WaypointSpacing = 4
+            })
+
+            local success = pcall(function()
+                path:ComputeAsync(root.Position, targetRoot.Position)
+            end)
+
+            if success and path.Status == Enum.PathStatus.Success then
+                local waypoints = path:GetWaypoints()
+                local destination = targetRoot.Position
+
+                for _, waypoint in ipairs(waypoints) do
+                    if not State.Follow or FollowToken ~= myToken then
+                        break
+                    end
+
+                    if not target.Parent or not targetRoot.Parent then
+                        break
+                    end
+
+                    -- Recalculate if the target moves significantly.
+                    if (targetRoot.Position - destination).Magnitude > 8 then
+                        break
+                    end
+
+                    if waypoint.Action == Enum.PathWaypointAction.Jump then
+                        humanoid.Jump = true
+                    end
+
+                    humanoid:MoveTo(waypoint.Position)
+
+                    local started = os.clock()
+
+                    while State.Follow and FollowToken == myToken do
+                        if (root.Position - waypoint.Position).Magnitude < 3 then
+                            break
+                        end
+
+                        if (targetRoot.Position - destination).Magnitude > 8 then
+                            break
+                        end
+
+                        if os.clock() - started > 2.5 then
+                            break
+                        end
+
+                        task.wait(0.1)
+                    end
+                end
+            end
+
+            task.wait(0.2)
+        end
+
+        if FollowToken == myToken then
+            State.Follow = false
+
+            local character = LocalPlayer.Character
+            local humanoid = character
+                and character:FindFirstChildOfClass("Humanoid")
+            local root = character
+                and character:FindFirstChild("HumanoidRootPart")
+
+            if humanoid and root then
+                humanoid:MoveTo(root.Position)
+            end
+        end
+    end)
+end
+
+Register({ "target", "tgt" }, function(arg)
+    local player = ResolvePlayer(arg)
+    if player then State.Target = player.Name; Notify("Target: " .. player.Name) end
+end, "/target <name>")
+
+Register({ "spectate", "spec" }, function()
+    State.Spectate = true
+    StartSpectating()
+    Notify("Spectating.")
+end, "/spectate")
+
+Register({ "unspectate", "unspec" }, function()
+    State.Spectate = false
+    StopSpectating()
+    Notify("Stopped spectating.")
+end, "/unspectate")
+
+Register({ "follow", "fol" }, function()
+    State.Follow = true
+    StartFollow()
+    Notify("Following.")
+end, "/follow")
+
+Register({ "unfollow", "unfol" }, function()
+    State.Follow = false
+    StopFollow()
+    Notify("Stopped following.")
+end, "/unfollow")
+
+-- ANTI AFK
+Register({ "antiafk" }, function()
+    State.AntiAFK = true
+    SetAntiAFK(true)
+    Notify("AntiAFK on.")
+end, "/antiafk")
+
+Register({ "unantiafk" }, function()
+    State.AntiAFK = false
+    SetAntiAFK(false)
+    Notify("AntiAFK off.")
+end, "/unantiafk")
+
+-- ANTI TOUCH
+Register({ "antitouch" }, function()
+    State.AntiTouch = true
+    SetAntiTouch(true)
+    Notify("AntiTouch on.")
+end, "/antitouch")
+
+Register({ "unantitouch" }, function()
+    State.AntiTouch = false
+    SetAntiTouch(false)
+    Notify("AntiTouch off.")
+end, "/unantitouch")
+
+-- INSTANT PROMPTS
+Register({ "instantprompts" }, function()
+    State.InstantPrompts = true
+    SetInstantPrompts(true)
+    Notify("InstantPrompts on.")
+end, "/instantprompts")
+
+Register({ "uninstantprompts" }, function()
+    State.InstantPrompts = false
+    SetInstantPrompts(false)
+    Notify("InstantPrompts off.")
+end, "/uninstantprompts")
+
+Register({ "selffling", "sfling" }, function()
+    SelfFling()
+    Notify("Fling.")
+end, "/selffling")
+
+Register({ "selfthrow", "sthrow" }, function()
+    SelfThrow()
+    Notify("Throw.")
+end, "/selfthrow")
+
+Register({ "panic" }, function()
+    Panic()
+end, "/panic")
+
+Register({ "music", "mus" }, function(arg)
+    SetMusic(arg)
+end, "/music <id>")
+
+Register({ "unmusic", "stopmusic" }, function()
+    StopMusic()
+    Notify("Music stopped.")
+end, "/unmusic")
+
+Register({ "volume", "vol" }, function(arg)
+    local value = ParseNumber(arg, 0, 100)
+
+    if arg and value == nil then
+        Notify("Usage: /volume <0-100>")
+        return
+    end
+
+    if value ~= nil then
+        State.MusicVolume = value / 100
+    end
+
+    if MusicSound then
+        MusicSound.Volume = State.MusicVolume
+    end
+
+    Notify("Volume " .. math.floor(State.MusicVolume * 100 + 0.5) .. ".")
+end, "/volume <0-100>")
+
+Register({ "command", "commands", "cmds" }, function(arg)
+    local page = tonumber(arg) or 1
+    local perPage = 20
+    local seen, lines = {}, {}
+    for key, entry in pairs(Commands) do
+        if not seen[entry] then
+            seen[entry] = {}
+            table.insert(lines, entry)
+        end
+        table.insert(seen[entry], key)
+    end
+    table.sort(lines, function(a, b) return a.Name < b.Name end)
+
+    local totalPages = math.max(1, math.ceil(#lines / perPage))
+    page = math.clamp(page, 1, totalPages)
+    local first = (page - 1) * perPage + 1
+    local last = math.min(first + perPage - 1, #lines)
+
+    Notify("Commands page " .. page .. "/" .. totalPages .. " (" .. #lines .. " total)")
+    for i = first, last do
+        local entry = lines[i]
+        table.sort(seen[entry])
+        local names = {}
+        for _, name in ipairs(seen[entry]) do
+            table.insert(names, "/" .. name)
+        end
+        Notify(table.concat(names, " "))
+    end
+    if page < totalPages then
+        Notify("Type /command " .. (page + 1) .. " for more.")
+    end
+end, "/command [page]")
+
+Register({ "find", "cmdfind" }, function(arg)
+    local query = (arg or ""):lower()
+    if query == "" then
+        Notify("Usage: /find <text>")
+        return
+    end
+    local found = {}
+    for key, entry in pairs(Commands) do
+        if key:find(query, 1, true) then
+            table.insert(found, "/" .. key)
+        end
+    end
+    table.sort(found)
+    if #found == 0 then
+        Notify("No command matches '" .. query .. "'.")
+        return
+    end
+    Notify(#found .. " match(es): " .. table.concat(found, ", "))
+end, "/find <text>")
+---------------------------------------------------------------------------
+-- CHAT HOOK (TextChatService or Legacy)
+---------------------------------------------------------------------------
+local function HandleLine(text)
+    local trimmed = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed:sub(1, 1) ~= "/" then return false end
+    local body = trimmed:sub(2)
+    local name, arg = body:match("^(%S+)%s*(.*)$")
+    if not name then return false end
+    local cmd = Commands[name:lower()]
+    if not cmd then
+        Notify("Unknown command /" .. name .. ". Type /commands for the list.")
+        return true
+    end
+    local ok, err = pcall(cmd.Run, arg ~= "" and arg or nil)
+    if not ok then Notify("Error in /" .. name .. ": " .. tostring(err)) end
+    return true
+end
+
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+    task.defer(function()
+        local channels = TextChatService:WaitForChild("TextChannels")
+        local channel = channels:FindFirstChild("RBXGeneral") or channels:FindFirstChildWhichIsA("TextChannel")
+        if not channel then return end
+        for name in pairs(Commands) do
+            local c = Instance.new("TextChatCommand")
+            c.Name = "MOUSED_" .. name
+            c.PrimaryAlias = "/" .. name
+            c.Parent = TextChatService
+            c.Triggered:Connect(function(_, text)
+                local body = text:gsub("^/%S+%s*", "")
+                local ok, err = pcall(Commands[name].Run, body ~= "" and body or nil)
+                if not ok then Notify("Error in /" .. name .. ": " .. tostring(err)) end
+            end)
+        end
+        Notify("Loaded. Type /commands for the full list.")
+    end)
+else
+    LocalPlayer.Chatted:Connect(function(message)
+        HandleLine(message)
+    end)
+    Notify("Loaded (legacy chat). Type /commands for the full list.")
+end
+
+---------------------------------------------------------------------------
+-- RESPAWN REAPPLY
+---------------------------------------------------------------------------
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    if State.Invis then SetInvis(true) end
+    if State.SpeedEnabled then ApplySpeed() end
+    if State.JumpEnabled then ApplyJump() end
+    if State.FlyEnabled then StopFly(); StartFly() end
+    if State.NoclipEnabled then SetNoclip(false); SetNoclip(true) end
+    if State.GravityEnabled then Workspace.Gravity = State.CurrentGravity end
+    if State.HipHeightEnabled then
+    local h = char:FindFirstChildOfClass("Humanoid")
+
+    if h then
+        if HipHeightOriginals[h] == nil then
+            HipHeightOriginals[h] = h.HipHeight
+        end
+
+        h.HipHeight = State.CurrentHipHeight
+    end
+end
+    if State.ESP or State.TeamESP then RefreshESP() end
+end)
+
+---------------------------------------------------------------------------
+-- COMMAND UI
+---------------------------------------------------------------------------
+local CommandUI = { Gui = nil, List = nil, Box = nil, Open = false, Entries = {} }
+
+local function BuildCommandUI()
+    if CommandUI.Gui then return end
+
+    local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "MOUSED_CommandUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.Parent = PlayerGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Panel"
+    frame.Size = UDim2.fromOffset(420, 480)
+    frame.Position = UDim2.new(0.5, -210, 0.5, -240)
+    frame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+    frame.BackgroundTransparency = 0.05
+    frame.BorderSizePixel = 0
+    frame.Visible = false
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(60, 66, 80)
+    stroke.Thickness = 1
+    stroke.Parent = frame
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -80, 0, 40)
+    title.Position = UDim2.fromOffset(16, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.Text = "Commands"
+    title.TextSize = 16
+    title.TextColor3 = Color3.fromRGB(235, 238, 245)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(28, 28)
+    close.Position = UDim2.new(1, -36, 0, 6)
+    close.BackgroundColor3 = Color3.fromRGB(40, 44, 54)
+    close.BorderSizePixel = 0
+    close.Font = Enum.Font.GothamBold
+    close.Text = "X"
+    close.TextSize = 14
+    close.TextColor3 = Color3.fromRGB(200, 205, 215)
+    close.Parent = frame
+    local closeCorner = Instance.new("UICorner")
+    closeCorner.CornerRadius = UDim.new(0, 6)
+    closeCorner.Parent = close
+
+    local box = Instance.new("TextBox")
+    box.Name = "Search"
+    box.Size = UDim2.new(1, -32, 0, 34)
+    box.Position = UDim2.fromOffset(16, 46)
+    box.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
+    box.BorderSizePixel = 0
+    box.Font = Enum.Font.Gotham
+    box.PlaceholderText = "Search commands..."
+    box.PlaceholderColor3 = Color3.fromRGB(120, 126, 140)
+    box.Text = ""
+    box.TextSize = 14
+    box.TextColor3 = Color3.fromRGB(235, 238, 245)
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.ClearTextOnFocus = false
+    box.Parent = frame
+    local boxCorner = Instance.new("UICorner")
+    boxCorner.CornerRadius = UDim.new(0, 8)
+    boxCorner.Parent = box
+    local boxPad = Instance.new("UIPadding")
+    boxPad.PaddingLeft = UDim.new(0, 10)
+    boxPad.Parent = box
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Name = "List"
+    scroll.Size = UDim2.new(1, -32, 1, -100)
+    scroll.Position = UDim2.fromOffset(16, 88)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.ScrollBarImageColor3 = Color3.fromRGB(70, 76, 92)
+    scroll.CanvasSize = UDim2.new()
+    scroll.Parent = frame
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = scroll
+
+    CommandUI.Gui = gui
+    CommandUI.Frame = frame
+    CommandUI.List = scroll
+    CommandUI.Box = box
+
+    close.MouseButton1Click:Connect(function()
+        frame.Visible = false
+        CommandUI.Open = false
+    end)
+
+    box:GetPropertyChangedSignal("Text"):Connect(function()
+        CommandUI.Refresh(box.Text)
+    end)
+
+    box.FocusLost:Connect(function(enter)
+        if enter and box.Text ~= "" then
+            local text = box.Text
+            box.Text = ""
+            frame.Visible = false
+            CommandUI.Open = false
+            -- Run whatever was typed, with or without the leading slash.
+            CommandUI.Execute(text)
+        end
+    end)
+end
+
+function CommandUI.Collect()
+    local entries = {}
+    local seen = {}
+
+    for alias, entry in pairs(Commands) do
+        if type(entry) == "table" and type(entry.Run) == "function" then
+            if not seen[entry] then
+                seen[entry] = true
+                entry.Aliases = {}
+                table.insert(entries, entry)
+            end
+
+            table.insert(entry.Aliases, alias)
+        end
+    end
+
+    for _, entry in ipairs(entries) do
+        table.sort(entry.Aliases)
+    end
+
+    table.sort(entries, function(a, b)
+        return tostring(a.Name or "") < tostring(b.Name or "")
+    end)
+
+    CommandUI.Entries = entries
+    return entries
+end
+
+local CommandDescriptions = {
+    speed = "Changes your character's walking speed.",
+    unspeed = "Turns off custom walking speed.",
+    jump = "Changes your character's jump power or height.",
+    unjump = "Turns off custom jumping.",
+    jumploop = "Continuously reapplies your jump setting.",
+    unjumploop = "Stops the continuous jump loop.",
+    infinitejump = "Lets you jump repeatedly while airborne.",
+    uninfinitejump = "Turns off infinite jumping.",
+    fly = "Enables flight. Optionally enter a flight speed.",
+    unfly = "Disables flight.",
+    flyspeed = "Changes your current flight speed.",
+    noclip = "Lets your character pass through solid parts.",
+    unnoclip = "Turns off noclip.",
+    gravity = "Changes the world's gravity.",
+    ungravity = "Restores the default gravity.",
+    hipheight = "Changes your character's hip height.",
+    unhipheight = "Turns off the hip-height setting.",
+    spin = "Makes your character rotate continuously.",
+    unspin = "Stops character rotation.",
+    wallhop = "Enables the wallhop feature.",
+    unwallhop = "Disables wallhopping.",
+    invis = "Enables the fake-invisibility feature.",
+    uninvis = "Disables fake invisibility.",
+    feather = "Reduces your falling speed.",
+    unfeather = "Turns off feather falling.",
+    fakelag = "Temporarily anchors your character at intervals.",
+    unfakelag = "Stops fake lag.",
+    float = "Creates a platform beneath your character. Hold Q to rise and E to descend.",
+    unfloat = "Removes the floating platform.",
+    esp = "Highlights other players.",
+    unesp = "Turns off player ESP.",
+    teamesp = "Highlights players using team-based colors.",
+    unteamesp = "Turns off team ESP.",
+    tracers = "Displays lines pointing toward other players.",
+    untracers = "Turns off player tracers.",
+    xray = "Makes certain objects transparent.",
+    unxray = "Restores the original object visibility.",
+    fullbright = "Brightens the game environment.",
+    unfullbright = "Turns off fullbright.",
+    fpsboost = "Enables the FPS boost setting.",
+    unfpsboost = "Turns off the FPS boost setting.",
+    target = "Selects a player by name for target-based features.",
+    spectate = "Changes your camera to spectate another player.",
+    unspectate = "Returns your camera to your character.",
+    follow = "Starts following the selected target.",
+    unfollow = "Stops following your target.",
+    antiafk = "Enables the anti-AFK setting.",
+    unantiafk = "Disables the anti-AFK setting.",
+    antifling = "Enables the anti-fling setting. Protection logic is not implemented in this script.",
+    unantifling = "Disables the anti-fling setting.",
+    selffling = "Runs the self-fling function.",
+    selfthrow = "Runs the self-throw function.",
+    music = "Plays audio using the supplied asset ID.",
+    unmusic = "Stops the currently playing music.",
+    volume = "Changes music volume from 0 to 100.",
+    command = "Opens the command list. You can enter a search filter.",
+    find = "Opens the command list with matching commands filtered."
+    panic = "Resets everything and turns commands off."
+}
+
+function CommandUI.Refresh(query)
+        CommandUI.Collect()
+    local scroll = CommandUI.List
+    if not scroll then return end
+
+    for _, child in ipairs(scroll:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    query = (query or ""):lower()
+    local shown = 0
+
+    for _, entry in ipairs(CommandUI.Entries) do
+        local canonical = entry.Name
+        local description = CommandDescriptions[canonical]
+            or "No description available."
+
+        local matches = query == ""
+            or canonical:find(query, 1, true)
+            or description:lower():find(query, 1, true)
+
+        if not matches then
+            for _, alias in ipairs(entry.Aliases) do
+                if alias:find(query, 1, true) then
+                    matches = true
+                    break
+                end
+            end
+        end
+
+        if matches then
+            shown += 1
+
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, -8, 0, 48)
+            row.BackgroundColor3 = Color3.fromRGB(28, 31, 39)
+            row.BackgroundTransparency = 0.3
+            row.BorderSizePixel = 0
+            row.AutoButtonColor = true
+            row.Text = ""
+            row.LayoutOrder = shown
+            row.Parent = scroll
+
+            local rowCorner = Instance.new("UICorner")
+            rowCorner.CornerRadius = UDim.new(0, 6)
+            rowCorner.Parent = row
+
+            -- Command name
+            local main = Instance.new("TextLabel")
+            main.Size = UDim2.new(0.55, -10, 0, 21)
+            main.Position = UDim2.fromOffset(10, 3)
+            main.BackgroundTransparency = 1
+            main.Font = Enum.Font.GothamBold
+            main.Text = "/" .. canonical
+            main.TextSize = 13
+            main.TextColor3 = Color3.fromRGB(235, 238, 245)
+            main.TextXAlignment = Enum.TextXAlignment.Left
+            main.Parent = row
+
+            -- Description
+            local desc = Instance.new("TextLabel")
+            desc.Size = UDim2.new(1, -20, 0, 18)
+            desc.Position = UDim2.fromOffset(10, 25)
+            desc.BackgroundTransparency = 1
+            desc.Font = Enum.Font.Gotham
+            desc.Text = description
+            desc.TextSize = 11
+            desc.TextColor3 = Color3.fromRGB(155, 162, 178)
+            desc.TextXAlignment = Enum.TextXAlignment.Left
+            desc.TextTruncate = Enum.TextTruncate.AtEnd
+            desc.Parent = row
+
+            -- Aliases
+            local aliases = {}
+
+            for _, alias in ipairs(entry.Aliases) do
+                if alias ~= canonical then
+                    table.insert(aliases, "/" .. alias)
+                end
+            end
+
+            local aliasLabel = Instance.new("TextLabel")
+            aliasLabel.Size = UDim2.new(0.45, -10, 0, 21)
+            aliasLabel.Position = UDim2.new(0.55, 0, 0, 3)
+            aliasLabel.BackgroundTransparency = 1
+            aliasLabel.Font = Enum.Font.Gotham
+            aliasLabel.Text = table.concat(aliases, " ")
+            aliasLabel.TextSize = 10
+            aliasLabel.TextColor3 = Color3.fromRGB(130, 136, 150)
+            aliasLabel.TextXAlignment = Enum.TextXAlignment.Right
+            aliasLabel.TextTruncate = Enum.TextTruncate.AtEnd
+            aliasLabel.Parent = row
+
+            row.MouseButton1Click:Connect(function()
+                CommandUI.Box.Text = "/" .. canonical .. " "
+                CommandUI.Box:CaptureFocus()
+            end)
+        end
+    end
+
+    scroll.CanvasSize = UDim2.fromOffset(0, shown * 52)
+end
+
+function CommandUI.Show(filter)
+    BuildCommandUI()
+    CommandUI.Collect()
+    CommandUI.Frame.Visible = true
+    CommandUI.Open = true
+    CommandUI.Box.Text = ""
+    CommandUI.Refresh(filter or "")
+    if filter and filter ~= "" then
+        CommandUI.Box.Text = filter
+    end
+    CommandUI.Box:CaptureFocus()
+end
+
+Register({ "command", "commands", "cmds" }, function(arg)
+    CommandUI.Show(arg)
+end, "/command [filter]")
+
+Register({ "find", "cmdfind" }, function(arg)
+    CommandUI.Show(arg)
+end, "/find <text>")
+
+-- TextChatService commands above were registered before the Command UI
+-- commands existed, so register these late-added aliases here as well.
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+    for _, commandName in ipairs({ "command", "commands", "cmds", "find", "cmdfind" }) do
+        local chatCommand = Instance.new("TextChatCommand")
+        chatCommand.Name = "MOUSED_Late_" .. commandName
+        chatCommand.PrimaryAlias = "/" .. commandName
+        chatCommand.Parent = TextChatService
+
+        local registeredName = commandName
+        chatCommand.Triggered:Connect(function(_, fullText)
+            local body = fullText:gsub("^/%S+%s*", "")
+            local entry = Commands[registeredName]
+            if entry then
+                local ok, err = pcall(entry.Run, body ~= "" and body or nil)
+                if not ok then
+                    Notify("Error in /" .. registeredName .. ": " .. tostring(err))
+                end
+            end
+        end)
+    end
+end
+
+function CommandUI.Execute(text)
+    text = text:gsub("^/", "")
+    local name, arg = text:match("^(%S+)%s*(.*)$")
+    if not name then return end
+    local entry = Commands[name:lower()]
+    if not entry then
+        Notify("Unknown command: /" .. name)
+        return
+    end
+    local ok, err = pcall(entry.Run, arg ~= "" and arg or nil)
+    if not ok then
+        Notify("Error in /" .. name .. ": " .. tostring(err))
+    end
+end
+
+
+---------------------------------------------------------------------------
+-- DRAGGABLE COMMAND UI
+---------------------------------------------------------------------------
+
+local function MakeCommandUIDraggable()
+    local frame = CommandUI.Frame
+    if not frame or CommandUI.DragBound then return end
+    CommandUI.DragBound = true
+
+    -- Use the Commands title as the drag handle.
+    local title = frame:FindFirstChildOfClass("TextLabel")
+    if not title then return end
+
+    title.Active = true
+
+    local dragging = false
+    local dragStart = nil
+    local startPosition = nil
+
+    title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+            dragging = true
+            dragStart = input.Position
+            startPosition = frame.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+            local delta = input.Position - dragStart
+
+            frame.Position = UDim2.new(
+                startPosition.X.Scale,
+                startPosition.X.Offset + delta.X,
+                startPosition.Y.Scale,
+                startPosition.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+-- Apply dragging whenever the UI is created.
+local OriginalBuildCommandUI = BuildCommandUI
+
+BuildCommandUI = function()
+    OriginalBuildCommandUI()
+    MakeCommandUIDraggable()
+end
