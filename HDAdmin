@@ -2181,7 +2181,7 @@ local CommandDescriptions = {
     unmusic = "Stops the currently playing music.",
     volume = "Changes music volume from 0 to 100.",
     command = "Opens the command list. You can enter a search filter.",
-    find = "Opens the command list with matching commands filtered."
+    find = "Opens the command list with matching commands filtered.",
     panic = "Resets everything and turns commands off."
 }
 
